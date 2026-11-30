@@ -1,0 +1,114 @@
+name: Nook APK
+
+# How to use:
+#   1. Put the newest nook.zip in the repo root and push (or upload it on github.com).
+#   2. Wait for the green tick under the Actions tab (first run ~5-8 min, later runs faster).
+#   3. Open the finished run -> the summary at the bottom has the APK download link.
+#      The same file is also under Releases -> "Nook build N" -> Nook.apk.
+on:
+  push:
+    paths:
+      - "nook.zip"
+      - ".github/workflows/nook.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write # needed to publish the release
+
+# If you push two zips quickly, only the newest one is built.
+concurrency:
+  group: nook-build
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Unpack nook.zip
+        run: |
+          set -euo pipefail
+          if [ ! -f nook.zip ]; then
+            echo "::error::nook.zip is not in the repo root"
+            exit 1
+          fi
+          rm -rf _src
+          mkdir _src
+          unzip -q nook.zip -d _src
+
+          # Use the settings file closest to the top, ignoring macOS zip junk.
+          FILE=$(find _src -not -path '*/__MACOSX/*' \
+                   \( -name settings.gradle.kts -o -name settings.gradle \) \
+                 | awk -F/ '{print NF "\t" $0}' | sort -n | head -n1 | cut -f2-)
+          if [ -z "$FILE" ]; then
+            echo "::error::No settings.gradle.kts found inside nook.zip"
+            find _src -maxdepth 3 | head -50
+            exit 1
+          fi
+          echo "PROJECT=$(dirname "$FILE")" >> "$GITHUB_ENV"
+          echo "Found project in: $(dirname "$FILE")"
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 17
+
+      # The old workflow failed here: this action defaults to installing a package
+      # called "tools", which Google no longer publishes, so sdkmanager exited with
+      # an error. Asking for exactly what the project needs avoids that.
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: "platform-tools platforms;android-35 build-tools;34.0.0"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      - name: Build debug APK
+        working-directory: ${{ env.PROJECT }}
+        run: gradle assembleDebug --no-daemon --stacktrace
+
+      - name: Collect APK
+        run: |
+          set -euo pipefail
+          APK=$(find "$PROJECT/app/build/outputs/apk/debug" -name '*.apk' | head -n1)
+          if [ -z "$APK" ]; then
+            echo "::error::Build finished but no APK was produced"
+            exit 1
+          fi
+          cp "$APK" Nook.apk
+          ls -lh Nook.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nook-apk
+          path: Nook.apk
+          if-no-files-found: error
+
+      - name: Publish as a release (direct APK download)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          set -euo pipefail
+          TAG="build-$RUN_NUMBER"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            # A re-run of the same build: replace the file instead of failing.
+            gh release upload "$TAG" Nook.apk --clobber
+          else
+            gh release create "$TAG" Nook.apk \
+              --target "$GITHUB_SHA" \
+              --title "Nook build $RUN_NUMBER" \
+              --notes "Built from nook.zip" \
+              --latest
+          fi
+          {
+            echo "## Nook build $RUN_NUMBER is ready"
+            echo
+            echo "[Download Nook.apk](https://github.com/$GH_REPO/releases/download/$TAG/Nook.apk)"
+            echo
+            echo "Open that link on your phone (signed in to GitHub if the repo is private), then install."
+          } >> "$GITHUB_STEP_SUMMARY"
