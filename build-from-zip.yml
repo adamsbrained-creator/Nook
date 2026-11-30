@@ -1,0 +1,61 @@
+name: Build APK from zip
+
+# Put nook.zip in the repo root. Uploading a new nook.zip builds it automatically.
+on:
+  push:
+    paths:
+      - "nook.zip"
+      - ".github/workflows/build-from-zip.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Unpack nook.zip
+        run: |
+          mkdir -p _src
+          unzip -q nook.zip -d _src
+          FILE=$(find _src -name settings.gradle.kts | head -n1)
+          if [ -z "$FILE" ]; then
+            echo "No settings.gradle.kts found inside nook.zip"
+            exit 1
+          fi
+          echo "PROJECT=$(dirname "$FILE")" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: android-actions/setup-android@v3
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      - name: Build debug APK
+        working-directory: ${{ env.PROJECT }}
+        run: gradle assembleDebug --no-daemon --stacktrace
+
+      - name: Collect APK
+        run: cp "$PROJECT"/app/build/outputs/apk/debug/*.apk Nook.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nook-apk
+          path: Nook.apk
+
+      - name: Publish as a release (direct APK download)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "build-${{ github.run_number }}" Nook.apk \
+            --title "Nook build ${{ github.run_number }}" \
+            --notes "Built from nook.zip" \
+            --latest
