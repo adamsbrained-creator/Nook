@@ -1,0 +1,84 @@
+# Put this file at .github/workflows/build-apk.yml (replace the old one).
+# Upload a source zip to the repo root and push: this unpacks the newest zip and builds one release APK from it.
+# Only the APK is published (no mapping file, no debug build).
+name: Build APK
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Find the project
+        run: |
+          if [ -f gradlew ] || [ -f settings.gradle.kts ] || [ -f settings.gradle ]; then
+            echo "PROJECT_DIR=." >> "$GITHUB_ENV"
+            exit 0
+          fi
+
+          # newest zip by commit history, falling back to the highest name
+          ZIP=""
+          for f in $(git log --name-only --diff-filter=AM --pretty=format: -- '*.zip' | grep . | awk '!seen[$0]++'); do
+            if [ -f "$f" ]; then ZIP="$f"; break; fi
+          done
+          if [ -z "$ZIP" ]; then ZIP=$(ls *.zip 2>/dev/null | sort -V | tail -1); fi
+          if [ -z "$ZIP" ]; then echo "No project and no zip in the repo root"; exit 1; fi
+
+          echo "Using $ZIP"
+          rm -rf _src && mkdir _src
+          unzip -q "$ZIP" -d _src
+
+          # the project is where settings.gradle(.kts) is (closest to the top)
+          FILE=$(find _src -not -path '*/__MACOSX/*' \( -name settings.gradle.kts -o -name settings.gradle \) \
+                 | awk -F/ '{print NF "\t" $0}' | sort -n | head -n1 | cut -f2-)
+          if [ -z "$FILE" ]; then echo "No settings.gradle(.kts) found in $ZIP"; find _src -maxdepth 3 | head -40; exit 1; fi
+          echo "PROJECT_DIR=$(dirname "$FILE")" >> "$GITHUB_ENV"
+          echo "ZIP_NAME=$(basename "$ZIP" .zip)" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: "platform-tools platforms;android-35 build-tools;34.0.0"
+
+      # Used only when the project has no gradlew of its own.
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      # Release build (R8-shrunk, signed with the project's own fixed key, so each build installs over the last).
+      - name: Build release APK
+        run: |
+          cd "$PROJECT_DIR"
+          if [ -f gradlew ]; then
+            chmod +x gradlew
+            ./gradlew assembleRelease --no-daemon --stacktrace
+          else
+            gradle assembleRelease --no-daemon --stacktrace
+          fi
+
+      - name: Collect the APK
+        run: |
+          mkdir -p out
+          APK=$(find "$PROJECT_DIR" -path '*/build/outputs/apk/release/*.apk' | head -n1)
+          if [ -z "$APK" ]; then echo "No release APK was produced"; exit 1; fi
+          cp "$APK" "out/${ZIP_NAME:-app}.apk"
+          ls -lh out
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Nook-apk
+          path: out/*.apk
+          compression-level: 0
+          if-no-files-found: error
